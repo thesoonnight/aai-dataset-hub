@@ -1,0 +1,58 @@
+#!/usr/bin/python3
+import argparse, sqlite3, time, json
+from pathlib import Path
+root = Path(__file__).resolve().parent
+p = argparse.ArgumentParser()
+sub = p.add_subparsers(dest='command', required=True)
+sub.add_parser('list').add_argument('keyword', nargs='?', default='')
+sub.add_parser('backup')
+sub.add_parser('path').add_argument('key')
+fields = ['name','path','version','kind','tags','notes','topics','project','contact','source','license','usage']
+for action in ['add','edit']:
+    parser = sub.add_parser(action)
+    if action == 'edit':
+        parser.add_argument('id', type=int)
+    for field in fields:
+        parser.add_argument('--'+field, required=action=='add' and field in ('name','path'))
+args = p.parse_args()
+db = sqlite3.connect((root/'db'/'catalog.db').as_uri()+'?mode=rw',uri=True,timeout=30)
+db.row_factory = sqlite3.Row
+from catalog_sync import discover,resolve
+if args.command in ('list','path'):
+    discover(db,root)
+if args.command=='path':
+    resolve(db,args.key)
+elif args.command == 'list':
+    for row in db.execute('SELECT * FROM datasets ORDER BY id'):
+        if any(args.keyword.casefold() in str(v).casefold() for v in row):
+            print(json.dumps(dict(row),ensure_ascii=False))
+elif args.command == 'backup':
+    dest = root/'backups'/f'{time.time_ns()}.db'
+    with sqlite3.connect(dest) as copy:
+        db.backup(copy)
+        if copy.execute('PRAGMA integrity_check').fetchone()[0]!='ok':
+            p.error('backup check failed')
+    print(dest)
+else:
+    values = {k:getattr(args,k) for k in fields if getattr(args,k) is not None}
+    if not values:
+        p.error('supply fields to change')
+    if 'path' in values and not values['path'].startswith('s3://'):
+        path = Path(values['path'])
+        if not path.is_absolute() or not (path.is_dir() or path.is_file()):
+            p.error('expected existing absolute path')
+        values['path'] = str(path.resolve())
+    with db:
+        if args.command=='add':
+            columns = ','.join(values)
+            params = ','.join('?' for k in values)
+            record = db.execute(f'INSERT INTO datasets ({columns}) VALUES ({params})',list(values.values())).lastrowid
+        else:
+            record = args.id
+            updates = ','.join(k+'=?' for k in values)
+            if not db.execute(f'UPDATE datasets SET {updates},updated_utc=CURRENT_TIMESTAMP WHERE id=?', [*values.values(),record]).rowcount:
+                p.error('unknown id')
+        import os, pwd
+        db.execute('INSERT INTO changes(actor,action,record,fields) VALUES (?,?,?,?)',
+                   (pwd.getpwuid(os.getuid()).pw_name,args.command,record,json.dumps(values)))
+    print(record)

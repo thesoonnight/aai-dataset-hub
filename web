@@ -1,0 +1,247 @@
+#!/usr/bin/python3 -I
+import shlex
+import hashlib,json,os,pwd,secrets,sqlite3,sys,re
+from pathlib import Path
+sys.path[:0]=[str(Path(__file__).resolve().parent/'lib'),str(Path(__file__).resolve().parent)]
+from flask import Flask,abort,request,render_template_string,redirect,g
+from wsgiref.simple_server import make_server,WSGIRequestHandler
+
+app=Flask(__name__,static_folder=None)
+app.config['MAX_CONTENT_LENGTH']=65536
+root=Path(__file__).resolve().parent
+actor=pwd.getpwuid(os.getuid()).pw_name
+base='/'+secrets.token_urlsafe(32)+'/'
+tabs={'datasets':'数据集','projects':'项目与迁移约束','changes':'操作记录'}
+labels=dict(name='名称',version='版本',topics='主题（多个用逗号分隔）',project='关联项目',kind='数据类型',path='存储位置',contact='维护人',tags='其他标签',notes='备注',source='数据来源',license='许可与使用限制',usage='使用方法与数据划分')
+def topics(value):
+    return list(dict.fromkeys(x.strip() for x in re.split('[,，、]',value or '') if x.strip()))
+def digest(row):
+    return hashlib.sha256(json.dumps(row,sort_keys=True).encode()).hexdigest()
+@app.after_request
+def headers(response):
+    response.headers.update({'Referrer-Policy':'no-referrer','Cache-Control':'no-store','X-Frame-Options':'DENY'})
+    return response
+@app.teardown_appcontext
+def close(error):
+    if 'db' in g: g.db.close()
+@app.route(base,methods=['GET','POST'])
+def page():
+    table=request.args.get('t','datasets')
+    if table not in tabs: abort(404)
+    db=g.db=sqlite3.connect((root/'db/catalog.db').as_uri()+'?mode=rw',uri=True,timeout=30)
+    db.row_factory=sqlite3.Row
+    fields=list(labels) if table=='datasets' else ['name','path','contact','notes']
+    edit=request.args.get('edit')
+    if table=='changes': edit=None
+    if request.method=='POST':
+        if edit is None: abort(400)
+        db.execute('BEGIN IMMEDIATE')
+    old={}
+    if edit and edit!='new':
+        found=db.execute('SELECT * FROM '+table+' WHERE id=?',(edit,)).fetchone()
+        if not found: abort(404)
+        old=dict(found)
+    form=old or {'contact':actor}
+    error=''
+    if request.method=='POST':
+        if request.form.get('rev')!=digest(old):
+            return '记录已被其他人修改。请返回复制自己的修改，再刷新页面核对。',409
+        form={k:request.form[k].strip() for k in fields}
+        path=form['path']
+        if not form['name']: error='请输入名称'
+        if table=='datasets':
+            form['topics']=','.join(topics(form['topics']))
+            if path!=old.get('path') and not re.fullmatch(r's3://[^/\s]+(/.*)?',path):
+                p=Path(path)
+                if not p.is_absolute() or not (p.is_file() or p.is_dir()):
+                    error='请输入当前账号可访问的绝对路径或 s3://桶名/前缀'
+                else: form['path']=str(p.resolve())
+        if not error:
+            try:
+                with db:
+                    if old:
+                        rid=old['id']
+                        extra=',updated_utc=CURRENT_TIMESTAMP' if table=='datasets' else ''
+                        db.execute('UPDATE '+table+' SET '+','.join(k+'=?' for k in fields)+extra+' WHERE id=?', [*form.values(),rid])
+                        if table=='projects' and old['name']!=form['name']:
+                            db.execute('UPDATE datasets SET project=?,updated_utc=CURRENT_TIMESTAMP WHERE project=?',(form['name'],old['name']))
+                    else:
+                        rid=db.execute('INSERT INTO '+table+' ('+','.join(fields)+') VALUES ('+','.join('?' for k in fields)+')',list(form.values())).lastrowid
+                    delta={k:[old.get(k),v] for k,v in form.items() if old.get(k)!=v}
+                    db.execute('INSERT INTO changes(actor,action,record,fields) VALUES(?,?,?,?)',(actor,tabs[table]+('修改' if old else '新增'),rid,json.dumps(delta,ensure_ascii=False)))
+                return redirect(base+'?t='+table+'&saved='+str(rid),303)
+            except sqlite3.IntegrityError: error='数据路径或项目名称已登记，请查询后编辑原记录。'
+    if table=='datasets' and not edit: discover(db,root)
+    stamp=signature(db)
+    rows=[dict(r) for r in db.execute('SELECT * FROM '+table+' ORDER BY rowid DESC'+(' LIMIT 200' if table=='changes' else ''))]
+    q=request.args.get('q','').strip()
+    selected=request.args.get('topic','')
+    scope=request.args.get('scope','')
+    favorites={r[0] for r in db.execute('SELECT record FROM favorites WHERE actor=?',(actor,))}
+    if table=='datasets':
+        if scope=='mine': rows=[r for r in rows if r['id'] in favorites]
+        if scope in ('disk','s3'): rows=[r for r in rows if r['path'].startswith('s3://')==(scope=='s3')]
+    counts=dict.fromkeys(['国画','油画','历史人物','文物','跨文化','待分类'],0)
+    for r in rows:
+        r['themes']=topics(r.get('topics')) or ['待分类']
+        for x in r['themes']: counts[x]=counts.get(x,0)+1
+    total=len(rows)
+    rows=[r for r in rows if (not selected or selected in r['themes']) and any(q.casefold() in str(v).casefold() for v in r.values())]
+    projects=[r[0] for r in db.execute('SELECT name FROM projects UNION SELECT project FROM datasets')]
+    return render_template_string((root/'ui3.html').read_text(),install=root,hub_command=shlex.quote(str(root/'hub')),scope=scope,favorites=favorites,stamp=stamp,status=status,tabs=tabs,t=table,actor=actor,rows=rows,total=total,q=q,counts=counts,selected=selected,edit=edit,fields=fields,labels=labels,form=form,rev=digest(old),error=error,projects=projects)
+from catalog_sync import discover,status
+import tempfile, shutil, ctypes, time
+uploads={}
+def connection():
+    g.db=sqlite3.connect((root/'db/catalog.db').as_uri()+'?mode=rw',uri=True,timeout=30)
+    return g.db
+def signature(db):
+    return digest([tuple(r)+(status(r[1]),) for r in db.execute('SELECT id,path,updated_utc FROM datasets ORDER BY id')]+[db.execute('SELECT max(rowid) FROM changes').fetchone()[0]])
+@app.get(base+'refresh')
+def refresh():
+    db=connection()
+    discover(db,root)
+    return signature(db)
+def component(x):
+    return isinstance(x,str) and x not in ('','.','..') and len(x.encode())<=255 and not any(c in x for c in '/\\\x00\r\n')
+@app.post(base+'start')
+def start():
+    for token,state in list(uploads.items()):
+        if time.time()-state['active']>86400:
+            uploads.pop(token)['stage'].cleanup()
+    info=request.get_json()
+    name,version=info['name'].strip(),info['version'].strip()
+    folder=name+('@'+version if version else '')
+    if not name or not component(folder) or folder.startswith('.') or '@' in name+version:
+        return '名称或版本无效，请避开 /、@ 和隐藏目录名',400
+    target=root/'data'/folder
+    if os.path.lexists(target) or connection().execute('SELECT 1 FROM datasets WHERE path=?',(str(target),)).fetchone():
+        return '该位置已存在，请填写新版本',409
+    if int(info['count'])<1 or not 0<=int(info['size'])<shutil.disk_usage(root).free-1024**3:
+        return '文件数量无效或空间不足',400
+    stage=tempfile.TemporaryDirectory(prefix='.upload-',dir=root/'data')
+    payload=Path(stage.name)/'payload'
+    payload.mkdir()
+    token=secrets.token_hex(16)
+    uploads[token]=dict(stage=stage,payload=payload,target=target,info=info,count=0,size=0,active=time.time())
+    return token
+@app.post(base+'transfer/<token>/<op>')
+def transfer(token,op):
+    state=uploads.get(token)
+    if not state: return '上传会话已结束',404
+    state['active']=time.time()
+    info=state['info']
+    if op=='cancel':
+        uploads.pop(token)['stage'].cleanup()
+        return 'ok'
+    if op=='file':
+        parts=request.args['path'].split('/')
+        if not all(component(x) for x in parts): return '无效相对路径',400
+        size=int(request.args['size'])
+        if size<0 or size!=(request.content_length or 0) or size+state['size']>int(info['size']): return '文件长度异常',400
+        path=state['payload'].joinpath(*parts)
+        try:
+            path.parent.mkdir(parents=True,exist_ok=True)
+            with path.open('xb') as f:
+                remaining=size
+                while remaining:
+                    chunk=request.environ['wsgi.input'].read(min(1048576,remaining))
+                    if not chunk: return '传输中断',400
+                    f.write(chunk)
+                    remaining-=len(chunk)
+        except OSError: return '写入失败，请检查重名文件和可用空间',400
+        state['size']+=size
+        state['count']+=1
+        return 'ok'
+    if op!='finish' or state['count']!=int(info['count']) or state['size']!=int(info['size']):
+        return '上传尚未完成',400
+    db=connection()
+    path=str(state['target'])
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        if db.execute('SELECT 1 FROM datasets WHERE path=?',(path,)).fetchone(): return '路径已登记',409
+        cur=db.execute('INSERT INTO datasets(name,version,path,topics,contact,kind,notes) VALUES(?,?,?,?,?,?,?)',
+            (info['name'].strip(),info['version'].strip(),path,','.join(topics(info['topics'])),actor,'目录','上传时核对 %s 个文件，共 %s 字节'%(state['count'],state['size'])))
+        db.execute('INSERT INTO changes(actor,action,record,fields) VALUES(?,?,?,?)',(actor,'网页上传',cur.lastrowid,path))
+        if ctypes.CDLL(None).renameat2(-100,os.fsencode(state['payload']),-100,os.fsencode(path),1):
+            db.rollback()
+            return '发布失败，目标可能已存在',409
+    uploads.pop(token)['stage'].cleanup()
+    return str(cur.lastrowid)
+
+import stat,itertools,csv,io
+from contextlib import contextmanager
+from flask import jsonify,Response
+
+@app.post(base+'favorite/<int:rid>')
+def favorite(rid):
+    db=connection()
+    with db:
+        if request.get_json()['on']:
+            db.execute('INSERT OR IGNORE INTO favorites SELECT ?,id FROM datasets WHERE id=?',(actor,rid))
+        else:
+            db.execute('DELETE FROM favorites WHERE actor=? AND record=?',(actor,rid))
+    return 'ok'
+
+@contextmanager
+def opened(path):
+    fd=os.open('/',os.O_RDONLY|os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:]:
+            if part.startswith('.'): raise PermissionError()
+            new=os.open(part,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+            os.close(fd)
+            fd=new
+        yield fd
+    finally:
+        os.close(fd)
+
+@app.get(base+'browse/<int:rid>')
+def browse(rid):
+    row=connection().execute('SELECT path FROM datasets WHERE id=?',(rid,)).fetchone()
+    if not row: abort(404)
+    folder=Path(row[0])
+    allowed=[root/'data']+[Path(x) for x in json.loads((root/'preview-roots.json').read_text())]
+    if not any(p==folder or p in folder.parents for p in allowed):
+        return '此位置未开放预览，可复制地址使用。',403
+    rel=Path(request.args.get('file',''))
+    if rel.is_absolute() or '..' in rel.parts: abort(400)
+    path=folder/rel
+    try:
+        with opened(path) as fd:
+            st=os.fstat(fd)
+            info=dict(path=str(path),size=st.st_size,modified=int(st.st_mtime))
+            if stat.S_ISDIR(st.st_mode):
+                page=request.args.get('page',0,type=int)
+                if not 0<=page<=100000: abort(400)
+                with os.scandir(fd) as scan:
+                    visible=(x for x in scan if not x.name.startswith('.') and not x.is_symlink())
+                    items=list(itertools.islice(visible,page*40,page*40+41))
+                    entries=[dict(name=x.name,dir=x.is_dir(follow_symlinks=False)) for x in items[:40]]
+                return jsonify(**info,entries=entries,more=len(items)>40)
+            if not stat.S_ISREG(st.st_mode): abort(403)
+            ext=path.suffix.lower()
+            mime={'.jpg':'image/jpeg','.jpeg':'image/jpeg','.png':'image/png','.webp':'image/webp'}
+            if ext in mime and st.st_size<=12*1024**2:
+                if request.args.get('image'):
+                    with os.fdopen(os.dup(fd),'rb') as f:
+                        return Response(f.read(12*1024**2),mimetype=mime[ext],headers={'X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'; sandbox"})
+                return jsonify(**info,image=True)
+            if ext in ('.txt','.csv','.tsv','.json','.jsonl','.md','.xml','.yaml','.yml'):
+                raw=os.read(fd,32768)
+                text=raw.decode('utf-8-sig',errors='replace')
+                if ext in ('.csv','.tsv'):
+                    rows=csv.reader(io.StringIO(text),delimiter=',' if ext=='.csv' else '\t')
+                    return jsonify(**info,rows=[[v[:300] for v in r[:12]] for r in itertools.islice(rows,12)])
+                return jsonify(**info,text=text)
+            return jsonify(**info)
+    except (OSError,ValueError):
+        return '无法访问。请检查路径、权限或软链。',403
+
+class Quiet(WSGIRequestHandler):
+    def log_message(self,*args): pass
+if __name__=='__main__':
+    port=int(sys.argv[1])
+    with make_server('127.0.0.1',port,app,handler_class=Quiet) as server:
+        print('http://127.0.0.1:'+str(port)+base,flush=True)
+        server.serve_forever()

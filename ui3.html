@@ -1,0 +1,175 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AAI 数据目录</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f2;color:#192e29;font:15px/1.6 Inter,"Microsoft YaHei",sans-serif}header{background:#153d35;color:white}nav,main{max-width:1180px;margin:auto;padding:20px 4%}nav,section,.filters{display:flex;align-items:center;gap:14px;flex-wrap:wrap}nav strong{margin-right:auto;font-size:20px}a{color:#136453;text-decoration:none}nav a{color:#cae1d8}a:hover,nav .active{text-decoration:underline;text-underline-offset:6px}section h1{margin-right:auto}input,textarea,button,.btn,.chip{font:inherit;border:1px solid #cad6cf;border-radius:7px;padding:9px 14px;background:white}button,.btn,.on{background:#166453;color:white;cursor:pointer}input,textarea{width:100%}.filters{gap:8px;margin:16px 0}.filters input{flex:1;min-width:190px}.chip{padding:5px 12px}article,.panel{background:white;border:1px solid #dce3dd;padding:19px 24px;border-radius:10px;margin:12px 0;overflow-wrap:anywhere}article b{font-size:18px}small,.muted{color:#52685f}code{display:block;color:#28534a;user-select:all;margin:7px 0}article a{float:right}em{font-style:normal;background:#ebf3ee;color:#205b49;padding:2px 8px;display:inline-block;margin:3px;border-radius:4px}label{display:block;margin:12px 0}.panel{max-width:720px}p{margin:6px 0;white-space:pre-wrap}.error{color:#ac3422}
+</style>
+<style>
+.actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0}
+.secondary,select{font:inherit;color:#215849;background:#f4f8f5;border:1px solid #cad6cf;border-radius:7px;padding:8px 12px}
+button:hover{filter:brightness(.94)}summary{cursor:pointer;color:#166453}details[open] summary{margin-bottom:12px}
+.files{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:6px}
+.files button{text-align:left;overflow-wrap:anywhere}.sample{overflow:auto;max-height:450px;background:#f6f7f4}
+td{padding:6px 12px;border:1px solid #dae5de;min-width:105px}tr:first-child{background:#e1eee8;font-weight:bold}
+article img{max-width:100%;max-height:480px;object-fit:contain}pre{white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+<script>
+async function copyValue(btn,value){
+  const label=btn.textContent
+  try{await navigator.clipboard.writeText(value);btn.textContent='已复制';setTimeout(()=>btn.textContent=label,1300)}
+  catch{prompt('复制',value)}
+}
+async function star(btn,id){
+  const on=btn.getAttribute('aria-pressed')!=='true'
+  btn.disabled=true
+  try{
+    await post('favorite/'+id,{on})
+    btn.setAttribute('aria-pressed',String(on))
+    btn.textContent=on?'★ 已收藏':'☆ 收藏'
+    if(!on && document.querySelector('[name=scope]').value==='mine')btn.closest('article').hidden=true
+  }catch(e){alert(e.message)}finally{btn.disabled=false}
+}
+function node(parent,tag,text='',style=''){
+  const n=document.createElement(tag)
+  n.textContent=text;n.className=style;parent.append(n);return n
+}
+function action(parent,label,fn){
+  const btn=node(parent,'button',label,'secondary')
+  btn.onclick=()=>fn(btn)
+}
+async function browse(box,id,path='',page=0,back=null){
+  const load=()=>browse(box,id,path,page,back)
+  const url='browse/'+id+'?file='+encodeURIComponent(path)+'&page='+page
+  box.replaceChildren()
+  const bar=node(box,'div','','actions')
+  if(back)action(bar,'返回上层',back)
+  action(bar,'刷新',load)
+  const msg=node(box,'small','正在读取…')
+  try{
+    const resp=await fetch(url)
+    if(!resp.ok)throw Error(await resp.text())
+    const data=await resp.json()
+    if(!box.contains(msg))return
+    action(bar,'复制当前位置',btn=>copyValue(btn,data.path))
+    msg.textContent=(path||'根位置')+' · 修改时间 '+new Date(data.modified*1000).toLocaleString()
+    if(data.entries){
+      const pages=node(box,'div','','actions')
+      if(page)action(pages,'上一页',()=>browse(box,id,path,page-1,back))
+      node(pages,'small','第 '+(page+1)+' 页 · '+data.entries.length+' 项')
+      if(data.more)action(pages,'下一页',()=>browse(box,id,path,page+1,back))
+      const grid=node(box,'div','','files')
+      for(const e of data.entries)action(grid,(e.dir?'▸ ':'')+e.name,()=>browse(box,id,(path?path+'/':'')+e.name,0,load))
+      return
+    }
+    msg.textContent+=' · '+data.size.toLocaleString()+' 字节'
+    if(data.image){
+      const img=node(node(box,'div'),'img')
+      img.alt=path;img.src=url+'&image=1'
+    }else if(data.rows){
+      node(box,'p','表格节选 · 最多 12 行 × 12 列')
+      const table=node(node(box,'div','','sample'),'table')
+      for(const row of data.rows){
+        const tr=node(table,'tr')
+        for(const value of row)node(tr,'td',value)
+      }
+    }else if(data.text!==undefined){
+      node(box,'p','文本节选 · 最多 32 KiB')
+      node(box,'pre',data.text,'sample')
+    }else node(box,'p','该格式或大小暂不支持内容预览。')
+  }catch(e){msg.textContent=e.message}
+}
+</script><header><nav><strong>AAI 数据目录</strong>{% for k,v in tabs.items() %}<a class="{{'active' if t==k}}" href="?t={{k}}">{{v}}</a>{% endfor %}<span>{{actor}}</span></nav></header>
+<main>{% if edit %}
+<h1>{{'新增' if edit=='new' else '编辑'}}{{'项目' if t=='projects' else '数据集'}}</h1>
+<form class="panel" method="post"><input type="hidden" name="rev" value="{{rev}}">
+{% for k in fields %}<label>{{labels[k]}}{% if k in ['notes','usage'] %}<textarea name="{{k}}" rows="4">{{form.get(k,'')}}</textarea>{% else %}<input name="{{k}}" value="{{form.get(k,'')}}" list="options-{{k}}" {{'required' if k=='name' or (k=='path' and t=='datasets')}}>{% endif %}</label>{% endfor %}
+{% for key,choices in [('project',projects),('topics',counts)] %}<datalist id="options-{{key}}">{% for x in choices %}<option value="{{x}}">{% endfor %}</datalist>{% endfor %}
+<p class="error">{{error}}</p><button>保存记录</button> <a href="?t={{t}}">取消</a></form>
+{% else %}
+<section><h1>{{tabs[t]}}</h1>{% if t!='changes' %}<a class="btn" href="?t={{t}}&edit=new">{{'登记已有路径' if t=='datasets' else '新增项目'}}</a>{% endif %}</section>
+{% if t=='datasets' %}
+<details id="uploader" class="panel" style="max-width:none"><summary style="cursor:pointer;color:#166453;font-weight:bold">上传数据集或新版本</summary>
+<form id="upload"><label>选择整个文件夹（保留内部目录）<input type="file" id="folder" webkitdirectory multiple></label>
+<label>或选择文件（压缩包按原样保存）<input type="file" id="files" multiple></label>
+<label>数据集名称<input id="title" required></label><label>版本<input id="version" placeholder="例如 v1"></label>
+<label>主题<input id="themes" placeholder="例如 国画,人物画"></label>
+<button>上传并登记</button> <progress id="progress" value="0" max="100"></progress> <span id="message" role="status"></span></form></details>
+<small>外部传输到 {{install}}/data/名称@版本，列表每 15 秒检查一次。建议先传入隐藏目录，传完改名。</small>
+<script>
+const el=id=>document.getElementById(id)
+let batch=[], busy=false
+for(const key of ['folder','files']) el(key).onchange=()=>{
+  el(key==='files'?'folder':'files').value=''
+  batch=Array.from(el(key).files)
+  if(batch.length && !el('title').value) el('title').value=(batch[0].webkitRelativePath||batch[0].name).split('/')[0]
+}
+async function post(path,body){
+  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})})
+  const value=await r.text()
+  if(!r.ok) throw Error(value)
+  return value
+}
+el('upload').onsubmit=async e=>{
+  e.preventDefault()
+  if(busy || !batch.length){el('message').textContent='请选择文件';return}
+  busy=true
+  let endpoint,done=0
+  const size=batch.reduce((n,f)=>n+f.size,0)
+  const controls=el('upload').querySelectorAll('input,button')
+  controls.forEach(x=>x.disabled=true)
+  try{
+    endpoint='transfer/'+await post('start',{name:el('title').value,version:el('version').value,topics:el('themes').value,count:batch.length,size})+'/'
+    for(const [i,f] of batch.entries()){
+      const path=f.webkitRelativePath?f.webkitRelativePath.split('/').slice(1).join('/'):f.name
+      el('message').textContent=(i+1)+' / '+batch.length+' · '+path
+      await new Promise((ok,fail)=>{
+        const xhr=new XMLHttpRequest()
+        xhr.open('POST',endpoint+'file?size='+f.size+'&path='+encodeURIComponent(path))
+        xhr.upload.onprogress=e=>el('progress').value=100*(done+e.loaded)/(size||1)
+        xhr.onerror=()=>fail(Error('连接中断'))
+        xhr.onload=()=>xhr.status===200?ok():fail(Error(xhr.responseText))
+        xhr.send(f)
+      })
+      done+=f.size
+    }
+    const id=await post(endpoint+'finish')
+    busy=false
+    location.href='?saved='+id
+  }catch(err){
+    if(endpoint) post(endpoint+'cancel').catch(()=>{})
+    el('message').textContent=err.message
+    busy=false
+    controls.forEach(x=>x.disabled=false)
+  }
+}
+window.onbeforeunload=e=>{if(busy){e.preventDefault();e.returnValue=''}}
+async function copyPath(btn){
+  const path=btn.closest('article').querySelector('code').textContent
+  try{await navigator.clipboard.writeText(path);btn.textContent='已复制';setTimeout(()=>btn.textContent='复制路径',1500)}
+  catch{prompt('复制路径',path)}
+}
+function idle(){return !busy && !document.hidden && !document.querySelector('details[open]') && !batch.length && !document.querySelector('input:focus') && document.querySelector('[name=q]').value===document.querySelector('[name=q]').defaultValue}
+setInterval(async()=>{
+  if(!idle())return
+  try{
+    const r=await fetch('refresh')
+    if(r.ok && await r.text()!=={{stamp|tojson}} && idle())location.reload()
+  }catch{}
+},15000)
+</script>{% endif %}
+{% if request.args.saved %}<p>已保存记录 #{{request.args.saved}}</p>{% endif %}
+<form class="filters"><input type="hidden" name="t" value="{{t}}"><input type="hidden" name="topic" value="{{selected}}"><input name="q" aria-label="关键词" placeholder="搜索名称、项目、路径或维护人" value="{{q}}">{% if t=='datasets' %}<select aria-label="查看范围" name="scope" onchange="this.form.requestSubmit()">{% for k,v in [('','全部位置'),('mine','我的收藏'),('disk','磁盘文件'),('s3','MinIO')] %}<option value="{{k}}" {{'selected' if scope==k}}>{{v}}</option>{% endfor %}</select>{% endif %}<button>搜索</button><a href="?t={{t}}">重置</a></form>
+{% if t=='datasets' %}<div class="filters">{% for x,n in [('',total)]+counts.items()|list %}<a class="chip {{'on' if selected==x}}" href="?scope={{scope|urlencode}}&topic={{x|urlencode}}&q={{q|urlencode}}">{{x or '全部'}} {{n}}</a>{% endfor %}</div>{% endif %}
+<small>{{rows|length}} 条匹配记录{% if t=='changes' %} · 最近 200 条 · UTC{% endif %}</small>
+{% for r in rows %}<article>{% if t=='changes' %}<b>{{r.actor}} · {{r.action}}</b> {{r.record or ''}} <small>{{r.utc}}</small><p>{{r.fields}}</p>
+{% else %}<a href="?t={{t}}&edit={{r.id}}">编辑</a><small>#{{r.id}}</small> <b>{{r.name}} {{r.version}}</b>
+{% if t=='datasets' %}{% for x in r.themes %}<em>{{x}}</em>{% endfor %}{% endif %}
+{% if t=='datasets' %}<div class="actions"><button onclick="copyPath(this)">复制路径</button>
+<button class="secondary" data-command="DATA_PATH=$({{hub_command}} path '#{{r.id}}')" onclick="copyValue(this,this.dataset.command)">复制 Bash 命令</button>
+<button class="secondary" aria-pressed="{{'true' if r.id in favorites else 'false'}}" onclick="star(this,{{r.id}})">{{'★ 已收藏' if r.id in favorites else '☆ 收藏'}}</button>
+<small>{{status(r.path)}}</small></div>{% endif %}<code>{{r.path or '路径待确认'}}</code>
+<div class="muted">{{r.kind}} {{r.project}} {{r.tags}} · {{r.contact or '维护人待认领'}}</div>
+<p>{{r.notes}}</p>
+{% if t=='datasets' %}<details ontoggle="if(this.open && this.lastElementChild.dataset.disk)browse(this.lastElementChild,{{r.id}})">
+<summary>{{'使用说明' if r.path.startswith('s3://') else '浏览文件与使用说明'}}</summary>
+<p>来源 · {{r.source or '待补充'}}　许可 · {{r.license or '待确认'}}</p>
+<p>{{r.usage or '可在编辑页补充数据划分与使用方法。'}}</p>
+{% if r.path.startswith('s3://') %}<small>通过 MinIO 客户端访问，需对应桶权限。</small>{% else %}<div data-disk="1"></div>{% endif %}</details>{% endif %}{% endif %}</article>{% else %}<article>暂无匹配记录</article>{% endfor %}{% endif %}</main></html>

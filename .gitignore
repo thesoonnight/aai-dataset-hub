@@ -1,0 +1,12 @@
+/data/
+/db/
+/backups/
+/lib/
+/upgrade*/
+/preview-roots.json
+*.db*
+*.sqlite*
+.env*
+.venv/
+__pycache__/
+*.log
